@@ -2,9 +2,9 @@ import json
 import logging
 
 from src.database import pool
-from src.domain import algorithm, decision
+from src.domain import algorithm, decision, retraction
 from src.domain.contract import Parameters
-from src.models import audit, datasets, runs
+from src.models import audit, datasets, retractions, runs
 
 
 logger = logging.getLogger(__name__)
@@ -16,20 +16,23 @@ def process_one():
         if job is None:
             return False
         dataset = datasets.retrieve(conn, job["dataset_id"])
+        registry = retractions.registry(conn)
     report = None
     failure = None
     try:
         parameters = Parameters.model_validate(job["parameters"])
-        result = algorithm.evaluate(dataset["rows"], parameters)
+        rows, basis = retraction.exclude(dataset["rows"], registry)
+        result = algorithm.evaluate(rows, parameters)
         records = result["records"]
         if not records or any(set(record) != set(records[0]) for record in records):
             raise ValueError("Calculation returned inconsistent output rows.")
         report = {
             "dataset_sha256": dataset["checksum"],
-            "observations": dataset["row_count"],
+            "observations": len(rows),
             "metrics": result["metrics"],
             "diagnostics": result["diagnostics"],
             "handoff": decision.handoff(result),
+            "retraction": basis,
             "artifact": {"columns": list(records[0]), "records": records},
         }
         json.dumps(report, allow_nan=False)

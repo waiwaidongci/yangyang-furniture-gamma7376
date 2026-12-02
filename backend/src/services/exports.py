@@ -7,6 +7,7 @@ from src.domain.contract import RESOURCE
 from src.enums import Verdict
 from src.errors import Problem
 from src.models import reviews, runs
+from src.services import retractions
 
 
 def publication(run_id):
@@ -15,8 +16,14 @@ def publication(run_id):
         if run is None:
             raise Problem(404, "run_missing", "Run was not found.")
         review = reviews.retrieve(conn, run_id)
+        # The retraction registry is read last, in the same transaction, so a
+        # withdrawal registered before this point takes effect immediately:
+        # the registry is the boundary between retraction and publication.
+        superseded = bool(retractions.affecting_run(conn, run))
     if review is None or review["verdict"] != Verdict.APPROVE:
         raise Problem(409, "release_not_approved", "Publication requires reviewer approval.")
+    if superseded:
+        raise Problem(409, "release_withdrawn", "A retraction invalidated these estimates. Recompute and re-approve before publishing.")
     return {
         "release_id": run_id,
         "resource": RESOURCE,

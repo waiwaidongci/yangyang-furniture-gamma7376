@@ -1,7 +1,9 @@
 from src.cache import wake_worker
 from src.database import pool
+from src.enums import RunState
 from src.errors import Problem
 from src.models import audit, datasets, runs
+from src.services import retractions
 
 
 def submit(data, actor_id, key):
@@ -21,9 +23,10 @@ def submit(data, actor_id, key):
 def detail(run_id):
     with pool.connection() as conn:
         run = runs.retrieve(conn, run_id)
-    if run is None:
-        raise Problem(404, "run_missing", "Run was not found.")
-    return run
+        if run is None:
+            raise Problem(404, "run_missing", "Run was not found.")
+        superseded = run["state"] == RunState.SUCCEEDED and bool(retractions.affecting_run(conn, run))
+    return {**run, "superseded": superseded}
 
 
 def list_runs(state, limit, offset):

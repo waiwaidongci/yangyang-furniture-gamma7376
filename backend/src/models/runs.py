@@ -36,6 +36,13 @@ def latest(conn, state, limit, offset):
     return conn.execute(query + " ORDER BY created_at DESC,id DESC LIMIT %s OFFSET %s", (*args, limit, offset)).fetchall()
 
 
+def latest_for_dataset(conn, dataset_id):
+    return conn.execute(
+        "SELECT * FROM runs WHERE dataset_id=%s ORDER BY created_at DESC, id DESC LIMIT 1",
+        (dataset_id,),
+    ).fetchone()
+
+
 def claim(conn):
     job = conn.execute(
         """WITH candidate AS (

@@ -1,9 +1,10 @@
 """Estimate strictly positive cleaning fluid usage under changing variance."""
 
+import hashlib
+
 import numpy as np
 from sklearn.linear_model import GammaRegressor
 from sklearn.metrics import mean_gamma_deviance
-from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
 from src.domain.numeric import matrix, number
@@ -11,6 +12,7 @@ from src.domain.numeric import matrix, number
 
 INPUTS = ("area_m2", "absorbency_pct", "soil_grade", "retest_needed")
 SEED = 622
+HOLDOUT_STEP = (1 << 64) // 4
 
 
 def design(rows):
@@ -27,6 +29,16 @@ def predict(history, candidates):
     return model.predict(scale.transform(design(candidates)))
 
 
+def holdout_member(row_id):
+    """Stable per-record train/holdout assignment.
+
+    The group of each record depends only on its ID, so retracting records
+    and recomputing never moves the surviving records between groups.
+    """
+    digest = hashlib.sha256(f"{SEED}:{row_id}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") < HOLDOUT_STEP
+
+
 def evaluate(rows, params):
     ordered = sorted(rows, key=lambda row: row["id"])
     history = [r for r in ordered if r["observed"]]
@@ -35,7 +47,10 @@ def evaluate(rows, params):
         raise ValueError("Gamma regression requires at least 30 records with strictly positive measured volume.")
     if any(r["used_ml"] != 0 for r in pending):
         raise ValueError("Pending upholstery items must use zero for used_ml.")
-    train, test = train_test_split(history, test_size=.25, random_state=SEED)
+    train = [r for r in history if not holdout_member(r["id"])]
+    test = [r for r in history if holdout_member(r["id"])]
+    if not train or not test:
+        raise ValueError("Train/holdout split is degenerate for this batch.")
     holdout = predict(train, test)
     measured = np.asarray([r["used_ml"] for r in test], dtype=float)
     multiplier = max(1.0, float(np.quantile(measured / holdout, params.reserve_quantile)))
@@ -55,7 +70,8 @@ def evaluate(rows, params):
     return {
         "metrics": {"holdout_gamma_deviance": number(mean_gamma_deviance(measured, holdout)),
                     "holdout_volume_mae_ml": number(np.mean(np.abs(measured - holdout)))},
-        "diagnostics": {"holdout_items": len(test), "reserve_quantile": params.reserve_quantile,
+        "diagnostics": {"holdout_items": len(test), "train_items": len(train),
+                        "reserve_quantile": params.reserve_quantile,
                         "holdout_portion_multiplier": number(multiplier),
                         "release_source": "pending" if pending else "held-out-replay"},
         "records": records,

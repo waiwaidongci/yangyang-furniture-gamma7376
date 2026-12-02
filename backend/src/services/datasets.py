@@ -3,8 +3,10 @@ import json
 
 from src.database import pool
 from src.domain.contract import MIN_ROWS, normalize
+from src.enums import RunState, Verdict
 from src.errors import Problem
-from src.models import audit, datasets
+from src.models import audit, datasets, reviews, runs
+from src.services import retractions
 
 
 def prepare(data):
@@ -42,3 +44,61 @@ def detail(dataset_id):
 def list_batches(limit, offset):
     with pool.connection() as conn:
         return datasets.latest(conn, limit, offset)
+
+
+def _batch_status(run, review, superseded):
+    if run is None:
+        return "no_run"
+    if run["state"] != RunState.SUCCEEDED:
+        return run["state"]
+    if superseded:
+        return "withheld_retraction"
+    if review is None:
+        return "pending_review"
+    if review["verdict"] == Verdict.REJECT:
+        return "rejected"
+    return "approved"
+
+
+def handoff_status(dataset_id):
+    """Per-batch read-back of the handoff status and its basis."""
+    with pool.connection() as conn:
+        dataset = datasets.retrieve(conn, dataset_id)
+        if dataset is None:
+            raise Problem(404, "dataset_missing", "Observation batch was not found.")
+        run = runs.latest_for_dataset(conn, dataset_id)
+        review = reviews.retrieve(conn, run["id"]) if run else None
+        report = (run or {}).get("report") or {}
+        applied = set((report.get("retraction") or {}).get("applied_retraction_ids", []))
+        withdrawn = [
+            {
+                "id": entry["id"],
+                "donation_id": entry["donation_id"],
+                "aliases": entry["aliases"],
+                "reason": entry["reason"],
+                "registered_by": entry["registered_by"],
+                "registered_at": entry["created_at"],
+                "matched_record_ids": entry["matched_record_ids"],
+                "applied_in_latest_run": str(entry["id"]) in applied,
+            }
+            for entry in retractions.affecting_dataset(conn, dataset_id)
+        ]
+        superseded = bool(
+            run and run["state"] == RunState.SUCCEEDED
+            and any(not entry["applied_in_latest_run"] for entry in withdrawn)
+        )
+    status = _batch_status(run, review, superseded)
+    run_block = None
+    if run is not None:
+        run_block = {
+            "id": run["id"], "state": run["state"],
+            "created_at": run["created_at"], "finished_at": run["finished_at"],
+            "metrics": report.get("metrics"), "handoff": report.get("handoff"),
+            "retraction": report.get("retraction"),
+            "superseded": superseded, "publishable": status == "approved",
+            "review": review,
+        }
+    return {
+        "dataset_id": dataset["id"], "name": dataset["name"], "status": status,
+        "retractions": withdrawn, "run": run_block,
+    }
